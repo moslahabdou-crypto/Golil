@@ -1,0 +1,124 @@
+name: Build Jar
+
+on:
+  push:
+  workflow_dispatch:
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Detect mod folder
+        id: detect
+        run: |
+          find_dirs() {
+            find . -type f -name build.gradle \
+              -not -path './.git/*' -not -path '*/.gradle/*' -not -path '*/build/libs/*' \
+              -exec dirname {} \;
+          }
+
+          # Prefer the folder whose gradle.properties says mod_id=calcium
+          pick_dir() {
+            local dirs
+            dirs=$(find_dirs)
+            [ -z "$dirs" ] && return 0
+            while IFS= read -r d; do
+              if grep -qs '^mod_id=calcium' "$d/gradle.properties"; then
+                echo "$d"
+                return 0
+              fi
+            done <<< "$dirs"
+            echo "$dirs" | head -n 1
+          }
+
+          DIR=$(pick_dir)
+
+          if [ -z "$DIR" ]; then
+            echo "No build.gradle found, looking for zip files..."
+            find . -iname '*.zip' -not -path './.git/*' -print0 |
+            while IFS= read -r -d '' Z; do
+              OUT="_unzipped/$(basename "$Z" .zip)"
+              echo "Unzipping: $Z -> $OUT"
+              mkdir -p "$OUT"
+              unzip -oq "$Z" -d "$OUT"
+            done
+            DIR=$(pick_dir)
+          fi
+
+          if [ -z "$DIR" ]; then
+            echo "::error::No build.gradle found anywhere in the repo. Repo contents:"
+            find . -not -path './.git/*' -not -name '.git' | head -n 100
+            exit 1
+          fi
+
+          echo "Found mod at: $DIR"
+          echo "dir=$DIR" >> "$GITHUB_OUTPUT"
+
+      - name: Inspect mod folder
+        working-directory: ${{ steps.detect.outputs.dir }}
+        run: |
+          echo "=== Mod folder: $(pwd) ==="
+          echo "--- All files ---"
+          find . -type f -not -path './.git/*' -not -path './build/*' -not -path './.gradle/*' | sort
+
+          echo "--- Build files ---"
+          MISSING=0
+          for f in build.gradle settings.gradle gradle.properties; do
+            if [ -f "$f" ]; then
+              echo "OK      $f"
+            else
+              echo "::error::Missing build file: $f"
+              MISSING=1
+            fi
+          done
+          if [ -f gradle/wrapper/gradle-wrapper.properties ]; then
+            echo "OK      gradle/wrapper/gradle-wrapper.properties"
+          else
+            echo "::warning::gradle/wrapper/gradle-wrapper.properties not found (ok, workflow installs Gradle itself)"
+          fi
+
+          echo "--- Mod files ---"
+          if [ -f src/main/resources/META-INF/mods.toml ]; then
+            echo "OK      src/main/resources/META-INF/mods.toml"
+          else
+            echo "::error::Missing src/main/resources/META-INF/mods.toml"
+            MISSING=1
+          fi
+          if find src/main/java -name '*.java' 2>/dev/null | grep -q .; then
+            echo "OK      Java sources: $(find src/main/java -name '*.java' | wc -l) files"
+          else
+            echo "::error::No .java sources under src/main/java"
+            MISSING=1
+          fi
+
+          echo "--- gradle.properties ---"
+          grep -E '^(mod_id|mod_version|minecraft_version|forge_version)=' gradle.properties || true
+
+          exit $MISSING
+
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: 17
+
+      - uses: gradle/actions/setup-gradle@v3
+        with:
+          gradle-version: 8.1.1
+
+      - name: Build jar
+        working-directory: ${{ steps.detect.outputs.dir }}
+        run: gradle jar reobfJar --no-daemon
+
+      - name: Check jar
+        working-directory: ${{ steps.detect.outputs.dir }}
+        run: |
+          ls -la build/libs
+          ls build/libs/*.jar
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: calcium-jar
+          path: ${{ steps.detect.outputs.dir }}/build/libs/*.jar
+          if-no-files-found: error
